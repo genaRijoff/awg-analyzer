@@ -327,6 +327,25 @@ function parseHRange(iface, key) {
   return { start: n, end: n, isRange: false, width: 0, raw: v };
 }
 
+// Серверы Cloudflare WARP и ProtonVPN — обычный WireGuard: S1-S4, H1-H4 и
+// HeaderProtectionKey у них штатные (0 / 1-4 / нет), иначе сервер отвергает
+// рукопожатие. Обфусцировать можно только клиента (Jc/Jmin/Jmax, I1-I5).
+// Ключ сервера и пулы адресов WARP — из hoaxisr/awg-manager (internal/warpscout).
+const WARP_PEER_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
+const WARP_V4_POOLS = /^(162\.159\.(192|193|195)|188\.114\.(96|97|98|99)|8\.6\.112|8\.34\.(70|146)|8\.35\.211|8\.39\.(125|204|214)|8\.47\.69)\./;
+function detectPlainServer(iface, peer) {
+  const host = getStr(peer, 'endpoint').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (getStr(peer, 'publickey') === WARP_PEER_KEY || /(^|\.)engage\.cloudflareclient\.com$/i.test(host) ||
+      WARP_V4_POOLS.test(host) || /^2606:4700:d[01]:/i.test(host)) {
+    return { kind: 'warp', name: 'Cloudflare WARP', hint: 'определён по ключу сервера или адресу Cloudflare' };
+  }
+  // Признак слабее: адрес клиента Proton фиксирован (10.2.0.2/32), но по нему одному серверу не опознать.
+  if (/(^|,)\s*10\.2\.0\.2\/32\s*(,|$)/.test(getStr(iface, 'address'))) {
+    return { kind: 'proton', name: 'ProtonVPN', hint: 'определён по Address 10.2.0.2/32 — признак косвенный' };
+  }
+  return null;
+}
+
 // ═══════════════════════════════════════════════════════════
 //  AWG 3.x PARAMS — параметры уровня УСТРОЙСТВА
 // ═══════════════════════════════════════════════════════════
@@ -471,26 +490,30 @@ function parseI1(i1) {
   result.startsWith_b = result.firstTag === 'b';
 
   // Валидно: <b ...> сразу, либо <r N><b ...> (рандомизация префикса).
-  // amneziawg-go нормально парсит <r N> пока N < 1000 (лимит проверяется
-  // отдельным правилом ниже). Невалидно: всё остальное (<t>, <c>, <rc> в начале).
+  // <r N> с N ≤ 1000 допустим (больший размер проверяется отдельным правилом
+  // ниже). Невалидно: всё остальное (<t>, <c>, <rc> в начале).
   const secondTag = result.tags[1] && result.tags[1].tag;
   const isRThenB = result.firstTag === 'r' && secondTag === 'b';
   if (!result.startsWith_b && !isRThenB) {
     result.errors.push('первый тег должен быть <b 0x...> (или <r N><b ...> для рандомизации префикса) — иначе парсер amneziawg-go ломается');
   }
 
-  // Лимит на тег — max 1000 байт (TAG_MAX_BYTES в amneziawg-go), 1000 само по себе валидно, больше — нет
+  // Лимит на тег — 1000 байт: 1000 само по себе валидно, больше — нет. Это лимит
+  // прошивки Keenetic (NDMS) и старых клиентов на базе amneziawg-go. По разбору
+  // hoaxisr/awg-manager (internal/signature/normalize.go) проверку «size must be
+  // less than 1000» из amneziawg-go убрали в PR #103; в актуальном upstream
+  // (08fe3d3, 03.09.2026) поиском по device/ лимита на тег не нашлось.
   const tooLargeR = result.rTagSizes.filter(n => n > 1000);
   const tooLargeRc = result.rcTagSizes.filter(n => n > 1000);
   const tooLargeRd = result.rdTagSizes.filter(n => n > 1000);
   if (tooLargeR.length > 0) {
-    result.errors.push(`<r ${tooLargeR[0]}> превышает лимит 1000 байт на тег — разбей на куски ≤1000`);
+    result.errors.push(`<r ${tooLargeR[0]}> превышает лимит 1000 байт на тег (лимит Keenetic и старых клиентов; актуальный amneziawg-go его не проверяет) — разбей на куски ≤1000`);
   }
   if (tooLargeRc.length > 0) {
-    result.errors.push(`<rc ${tooLargeRc[0]}> превышает лимит 1000 байт на тег`);
+    result.errors.push(`<rc ${tooLargeRc[0]}> превышает лимит 1000 байт на тег (лимит Keenetic и старых клиентов)`);
   }
   if (tooLargeRd.length > 0) {
-    result.errors.push(`<rd ${tooLargeRd[0]}> превышает лимит 1000 байт на тег`);
+    result.errors.push(`<rd ${tooLargeRd[0]}> превышает лимит 1000 байт на тег (лимит Keenetic и старых клиентов)`);
   }
 
   // <c> — старый тег, вызывает ErrorCode 1000
@@ -865,6 +888,8 @@ function runChecks(iface, peer, version) {
   const I3 = getStr(iface, 'i3');
   const I4 = getStr(iface, 'i4');
   const I5 = getStr(iface, 'i5');
+  // Сервер WARP/Proton — обычный WireGuard: S/H штатные, обфускация только клиентская
+  const ps = detectPlainServer(iface, peer);
 
   // ── KEYS ────────────────────────────────────────────────
   const privkey = getStr(iface, 'privatekey');
@@ -902,6 +927,10 @@ function runChecks(iface, peer, version) {
         hpkOk ? 'Корректный base64 симметричный ключ на 32 байта — шифрует заголовки WireGuard-пакетов целиком, вместе с типом сообщения' :
           'HeaderProtectionKey не является валидным base64-ключом на 32 байта — handshake не пройдёт',
         hpkOk ? 10 : 0, 10);
+    } else if (ps) {
+      push('Ключи', 'HeaderProtectionKey (AWG 3.x)', 'info', '(не задан)',
+        `HeaderProtectionKey не задан — для ${ps.name} так и надо: сервер на обычном WireGuard не расшифровал бы зашифрованный заголовок. Остальные ключи 3.x относятся к клиенту; AWG Manager часть из них для WARP выставляет сам, но совместимость конкретного набора с сервером проверяй на связи.`,
+        10, 10);
     } else {
       push('Ключи', 'HeaderProtectionKey (AWG 3.x)', 'fail', '(не задан)',
         `Заданы ключи ${verLabel} (${[...Object.values(awg3p.ranges), ...Object.values(awg3p.flags)].map(x => x.name).join(', ')}), но HeaderProtectionKey отсутствует — защита заголовков выключена, а конфиг всё равно требует новый клиент. Скорее всего ключ потерял импортёр клиента.`,
@@ -996,6 +1025,11 @@ function runChecks(iface, peer, version) {
       0, 0);
   }
 
+  if (ps) {
+    push('Сервер', 'Тип сервера', 'info', ps.name,
+      `Серверная часть — обычный WireGuard (${ps.hint}): S1–S4 = 0, H1–H4 = 1/2/3/4 и без HeaderProtectionKey здесь обязательны, иначе сервер отвергнет рукопожатие. Маскировать можно только клиента: Jc/Jmin/Jmax и I1–I5. Проверки S/H, порта и узкого Jmin/Jmax ниже учитывают этот режим.`, 0, 0);
+  }
+
   // ── JUNK PACKETS ────────────────────────────────────────
   const hasJc = Jc !== null;
   push('Junk-пакеты', 'Jc (количество)', !hasJc ? 'fail' : Jc === 0 ? 'warn' : Jc >= 3 && Jc <= 17 ? 'pass' : 'warn',
@@ -1014,13 +1048,14 @@ function runChecks(iface, peer, version) {
     const pname = version && version.toolzaProfile && version.toolzaProfile.name;
     const narrowOk = (pname || '').startsWith('Lite') || pname === 'AmneziaVPN';
     const rangeWide = jminOk && jmaxOk && (Jmax - Jmin) >= 50;
-    const jrangeOk = jminOk && jmaxOk && (rangeWide || narrowOk);
+    const jrangeOk = jminOk && jmaxOk && (rangeWide || narrowOk || !!ps);
 
     push('Junk-пакеты', 'Jmin/Jmax (диапазон размеров)', jrangeOk ? 'pass' : jminOk && jmaxOk ? 'warn' : 'fail',
       Jmin !== null && Jmax !== null ? `${Jmin}–${Jmax}` : '(не задан)',
       Jmin === null || Jmax === null ? 'Jmin/Jmax не заданы — нужны при Jc>0' :
       !jmaxOk ? `Jmax=${Jmax} должен быть ≤ 1280 (MTU)` :
       !jminOk ? `Jmin=${Jmin} вне диапазона 5-1024` :
+      (Jmax - Jmin) < 50 && ps ? `Jmin=${Jmin} Jmax=${Jmax} — для ${ps.name} узкий разброс допустим: подбор AWG Manager для WARP берёт Jmax−Jmin в пределах 20–100 байт` :
       (Jmax - Jmin) < 50 && narrowOk ? `Jmin=${Jmin} Jmax=${Jmax} — для профиля ${pname} это норма (DNS-пакеты маленькие)` :
       (Jmax - Jmin) < 50 ? `Диапазон ${Jmin}-${Jmax} слишком узкий — рекомендуется ≥50 (размеры предсказуемы)` :
       `Jmin=${Jmin} Jmax=${Jmax} — хороший диапазон, размеры непредсказуемы`,
@@ -1036,21 +1071,26 @@ function runChecks(iface, peer, version) {
   const s2Ok = hasS2 && S2 >= 0 && S2 <= s2Limit;
   const s1s2Conflict = hasS1 && hasS2 && (S1 + 56 === S2);
 
-  push('Handshake Padding (S1/S2)', 'S1 — Init prefix', !hasS1 ? 'info' : S1 === 0 ? 'warn' : s1Ok ? 'pass' : 'warn',
+  // У обычного WG-сервера (WARP/Proton) префиксов нет: S > 0 — ошибка, S = 0 — требование
+  const sPlainBad = v => !!ps && v !== null && v > 0;
+
+  push('Handshake Padding (S1/S2)', 'S1 — Init prefix', !hasS1 ? 'info' : sPlainBad(S1) ? 'fail' : S1 === 0 ? (ps ? 'pass' : 'warn') : s1Ok ? 'pass' : 'warn',
     hasS1 ? String(S1) : '(не задан)',
     !hasS1 ? 'S1 не задан — доступен в AWG 1.5 / 2.0' :
-    S1 === 0 ? 'S1=0 — рандомный префикс Init-пакета отключён' :
+    sPlainBad(S1) ? `S1=${S1} — ${ps.name} это обычный WireGuard-сервер, префиксов он не знает и отвергнет рукопожатие. Оставь S1=0.` :
+    S1 === 0 ? (ps ? `S1=0 — для ${ps.name} так и должно быть: сервер на обычном WireGuard ✓` : 'S1=0 — рандомный префикс Init-пакета отключён') :
     s1Ok ? `S1=${S1} — корректно ✓` :
     `S1=${S1} — вне диапазона 0-150`,
-    !hasS1 ? 1 : S1 === 0 ? 0 : s1Ok ? 6 : 3, 6);
+    !hasS1 ? 1 : sPlainBad(S1) ? 0 : S1 === 0 ? (ps ? 6 : 0) : s1Ok ? 6 : 3, 6);
 
-  push('Handshake Padding (S1/S2)', 'S2 — Response prefix', !hasS2 ? 'info' : S2 === 0 ? 'warn' : s2Ok ? 'pass' : 'warn',
+  push('Handshake Padding (S1/S2)', 'S2 — Response prefix', !hasS2 ? 'info' : sPlainBad(S2) ? 'fail' : S2 === 0 ? (ps ? 'pass' : 'warn') : s2Ok ? 'pass' : 'warn',
     hasS2 ? String(S2) : '(не задан)',
     !hasS2 ? 'S2 не задан — доступен в AWG 1.5 / 2.0' :
-    S2 === 0 ? 'S2=0 — рандомный префикс Response-пакета отключён' :
+    sPlainBad(S2) ? `S2=${S2} — ${ps.name} это обычный WireGuard-сервер, префиксов он не знает и отвергнет рукопожатие. Оставь S2=0.` :
+    S2 === 0 ? (ps ? `S2=0 — для ${ps.name} так и должно быть: сервер на обычном WireGuard ✓` : 'S2=0 — рандомный префикс Response-пакета отключён') :
     s2Ok ? `S2=${S2} — корректно (лимит ${s2Limit} байт) ✓` :
     `S2=${S2} — превышает лимит ${s2Limit} байт`,
-    !hasS2 ? 1 : S2 === 0 ? 0 : s2Ok ? 6 : 3, 6);
+    !hasS2 ? 1 : sPlainBad(S2) ? 0 : S2 === 0 ? (ps ? 6 : 0) : s2Ok ? 6 : 3, 6);
 
   // Совпадение ДЛИН пакетов после паддинга возвращает наблюдателю ровно то, что
   // паддинг прятал, — тип пакета. Базовые размеры из messages.h модуля:
@@ -1160,7 +1200,15 @@ function runChecks(iface, peer, version) {
   // сервере: 10 Мбит/с против 100+) без выигрыша в маскировке.
   const hpEnabled = !!hpk;
   let hStatus, hPts, hDetail;
-  if (isAwg3 && hpEnabled && hasAllH && !hHaveRanges) {
+  if (ps && (hpEnabled || (hasAllH && !defaultH))) {
+    hStatus = 'fail'; hPts = 0;
+    hDetail = `${ps.name} — обычный WireGuard-сервер: H1-H4 должны оставаться 1/2/3/4, HeaderProtectionKey не нужен. Сервер не прочитает изменённые или зашифрованные заголовки и отвергнет рукопожатие.`;
+  } else if (ps) {
+    hStatus = 'pass'; hPts = 12;
+    hDetail = hasAllH
+      ? `H1-H4 = 1/2/3/4 — для ${ps.name} это обязательно, а не недосмотр: сервер на обычном WireGuard ждёт штатные типы сообщений. Маскировка здесь только клиентская (Jc/Jmin/Jmax, I1–I5) ✓`
+      : `H1-H4 не заданы — для ${ps.name} так и надо: сервер на обычном WireGuard, штатные 1/2/3/4 ✓`;
+  } else if (isAwg3 && hpEnabled && hasAllH && !hHaveRanges) {
     hStatus = 'pass'; hPts = 12;
     hDetail = defaultH
       ? 'H1-H4 = 1/2/3/4 — на AWG 3.x это норма, а не сигнатура: HeaderProtectionKey шифрует заголовок целиком вместе с типом пакета, читать magic-заголовки снаружи нечем. Так же их оставляет официальный клиент Amnezia на 3.1 ✓'
@@ -1292,14 +1340,15 @@ function runChecks(iface, peer, version) {
     const epHost = ep.slice(0, -1).join(':').replace(/^\[|\]$/g, '');
     const portStdWG = epPort === 51820 || epPort === 51821;
 
-    push('Сервер', 'Endpoint порт', portStdWG ? 'warn' : epPort < 1024 ? 'warn' : 'pass',
+    push('Сервер', 'Endpoint порт', ps ? 'pass' : portStdWG ? 'warn' : epPort < 1024 ? 'warn' : 'pass',
       String(epPort),
+      ps ? `${epPort} — порт задаёт сервер ${ps.name}, менять его нельзя` :
       portStdWG ? `${epPort} — стандартный WireGuard порт, легко идентифицируется DPI. Смени на любой выше 1024.` :
       epPort === 443 ? '443 (HTTPS) — отлично маскируется под TLS трафик' :
       epPort === 53 ? '53 (DNS) — почти не блокируется' :
       epPort < 1024 ? `${epPort} — системный порт (<1024), могут быть проблемы` :
       `${epPort} — нормально`,
-      portStdWG ? 2 : epPort < 1024 ? 2 : 5, 5);
+      ps ? 5 : portStdWG ? 2 : epPort < 1024 ? 2 : 5, 5);
 
     const isIPv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(epHost);
     const isIPv6 = epHost.includes(':');
@@ -1413,7 +1462,10 @@ function runChecks(iface, peer, version) {
 // ═══════════════════════════════════════════════════════════
 //  SCORING
 // ═══════════════════════════════════════════════════════════
-function calcScores(checks, iface, version) {
+function calcScores(checks, iface, version, peer) {
+  // У обычного WG-сервера (WARP/Proton) серверной обфускации нет: кредит за версию AWG
+  // и за H-диапазоны не даём, остаются только клиентские Jc и I1-I5. Оценка — эвристика.
+  const ps = peer ? detectPlainServer(iface, peer) : null;
   const tp = checks.reduce((a, c) => a + c.pts, 0);
   const mp = checks.reduce((a, c) => a + c.max, 0);
   const total = Math.round((tp / mp) * 100);
@@ -1421,7 +1473,9 @@ function calcScores(checks, iface, version) {
   // DPI risk — чем выше тем хуже
   let dpi = 95;
   const a3 = version.awg3 || null;
-  if (version.ver === 'AWG 3.1') {
+  if (ps) {
+    // без кредита версии
+  } else if (version.ver === 'AWG 3.1') {
     // 3.1 = 3.0 плюс случайные хвосты рукопожатий и отсутствие cookie-ответов
     dpi -= (a3 && a3.sTooSmall ? 62 : 70);
     if (a3 && a3.flags && a3.flags['randomtrailers'] && !a3.flags['randomtrailers'].on) dpi += 4;
@@ -1438,7 +1492,9 @@ function calcScores(checks, iface, version) {
   // шифруется HeaderProtectionKey целиком, поэтому бонус даётся за сам факт
   // защиты заголовков, а не за форму H1-H4.
   const h1 = parseHRange(iface, 'h1');
-  if (a3 && a3.hpk) dpi -= 8;
+  if (ps) {
+    // H у такого сервера штатные — выигрыша от них нет
+  } else if (a3 && a3.hpk) dpi -= 8;
   else if (h1 && h1.isRange) dpi -= 8;
 
   const _i1raw = iface.i1 || '';
@@ -1462,6 +1518,7 @@ function calcScores(checks, iface, version) {
 function buildFixes(checks, iface, peer, version) {
   const fixes = [];
   const add = (severity, text) => fixes.push({ severity, text });
+  const ps = detectPlainServer(iface, peer);
 
   const Jc = getInt(iface, 'jc', null);
   const Jmin = getInt(iface, 'jmin', null);
@@ -1497,7 +1554,7 @@ function buildFixes(checks, iface, peer, version) {
     if (sVals.every(v => v !== null) && sVals.some(v => v < 12)) {
       add('crit', `HeaderProtectionKey задан, но S1-S4 меньше 12 (${sVals.map((v,i)=>`S${i+1}=${v}`).join(' ')}) — в первые 12 байт паддинга прячется nonce защиты заголовков. Ядерный модуль отвергнет такой конфиг («Unable to modify interface: Invalid argument»), go-реализация молча ослабит шифрование. Подними все S1-S4 до ≥12.`);
     }
-  } else if (awg3f.is3x) {
+  } else if (awg3f.is3x && !ps) {
     add('crit', `Заданы параметры AWG 3.x (${[...Object.values(awg3f.ranges), ...Object.values(awg3f.flags)].map(x => x.name).join(', ')}), но HeaderProtectionKey отсутствует — заголовки не шифруются, а конфиг всё равно требует нового клиента. Обычно ключ выбрасывает импортёр клиента: возьми .conf с сервера как есть.`);
   }
 
@@ -1530,8 +1587,20 @@ function buildFixes(checks, iface, peer, version) {
   const h3 = parseHRange(iface, 'h3');
   const h4 = parseHRange(iface, 'h4');
   const hDefaults = h1 && h2 && h3 && h4 && !h1.isRange && h1.start === 1 && h2.start === 2 && h3.start === 3 && h4.start === 4;
-  if (hDefaults && !hpkFix) {
+  if (hDefaults && !hpkFix && !ps) {
     add('crit', 'H1=1 H2=2 H3=3 H4=4 — дефолтные значения WireGuard, а заголовок здесь открытый. DPI сразу видит сигнатуру. Используй диапазоны по квадрантам uint32 (или перейди на AWG 3.x, где заголовок шифруется целиком).');
+  }
+
+  // Сервер WARP/Proton — обычный WireGuard: S/H штатные обязательно, обфускация только клиентская
+  if (ps) {
+    const s3p = getInt(iface, 's3', null);
+    const sNon = [S1, S2, s3p, S4].some(v => v !== null && v > 0);
+    const hNon = [h1, h2, h3, h4].some((h, i) => h && (h.isRange || h.start !== i + 1));
+    if (sNon || hNon || hpkFix) {
+      add('crit', `${ps.name} — обычный WireGuard-сервер: S1–S4 должны быть 0, H1–H4 — 1/2/3/4, HeaderProtectionKey не нужен. Иначе сервер не поймёт пакеты и отвергнет рукопожатие. Верни штатные значения, а маскируй только клиента: Jc/Jmin/Jmax и I1–I5.`);
+    } else {
+      add('note', `<strong>${ps.name}</strong> — серверная часть обычный WireGuard: S1–S4 = 0 и H1–H4 = 1/2/3/4 здесь обязательны, это не недочёт конфига. Маскировка только клиентская: Jc/Jmin/Jmax и I1–I5.`);
+    }
   }
 
   // Совпадение длин пакетов рукопожатия (базовые размеры 148/92/64 из messages.h)
@@ -1585,11 +1654,11 @@ function buildFixes(checks, iface, peer, version) {
   if (Jc !== null && Jc < 3 && Jc > 0) {
     add('med', `Jc=${Jc} — мало. Увеличь до 3-15 для лучшей обфускации.`);
   }
-  if (Jc === 0 || Jc === null) {
+  if ((Jc === 0 || Jc === null) && !(ps && version.ver === 'WireGuard')) {
     add('med', 'Jc = 0 или не задан — junk-пакеты отключены. Рекомендуется Jc = 5-12.');
   }
 
-  if (Jmin !== null && Jmax !== null && (Jmax - Jmin) < 50) {
+  if (Jmin !== null && Jmax !== null && (Jmax - Jmin) < 50 && !ps) {
     // Узкий диапазон — норма для DNS-мимикрии (Lite и AmneziaVPN):
     // DNS-пакеты маленькие и предсказуемого размера
     const pname = version && version.toolzaProfile && version.toolzaProfile.name;
@@ -1601,7 +1670,11 @@ function buildFixes(checks, iface, peer, version) {
 
   // === LOW (оптимизация) ===
   if (version.ver === 'WireGuard') {
-    add('high', 'Это чистый WireGuard без обфускации. Используй AmneziaWG — добавит Jc/S/H/I параметры.');
+    if (ps) {
+      add('low', `<strong>${ps.name}</strong>: серверу AWG не поставить, обфусцировать можно только клиента — Jc/Jmin/Jmax и I1–I5; S1–S4 = 0 и H1–H4 = 1/2/3/4 не трогай. Ориентир: подбор AWG Manager для WARP берёт Jc 4–6, Jmin 10–50, разброс Jmax−Jmin 20–100. Гарантии обхода DPI это не даёт — проверяй на своей сети.`);
+    } else {
+      add('high', 'Это чистый WireGuard без обфускации. Используй AmneziaWG — добавит Jc/S/H/I параметры.');
+    }
   }
 
   // AWG 1.x → 2.0 — это «Как усилить защиту» (шаг там есть), не срочная поломка
@@ -1610,7 +1683,7 @@ function buildFixes(checks, iface, peer, version) {
   if (pubEndpoint) {
     const ep = pubEndpoint.split(':');
     const epPort = parseInt(ep[ep.length - 1]);
-    if (epPort === 51820 || epPort === 51821) {
+    if (!ps && (epPort === 51820 || epPort === 51821)) {
       add('low', `Порт ${epPort} — стандартный WireGuard. Смени на случайный выше 1024 (например, 47300).`);
     }
   }
@@ -1624,7 +1697,29 @@ function buildFixes(checks, iface, peer, version) {
 // ═══════════════════════════════════════════════════════════
 //  UPGRADE PATH — как усилить защиту
 // ═══════════════════════════════════════════════════════════
-function buildUpgradePath(iface, version) {
+// Для WARP/Proton серверную часть менять нельзя: из «Как усилить» остаётся только клиентская обфускация.
+function buildPlainServerUpgrade(iface, ps) {
+  const steps = [];
+  const Jc = getInt(iface, 'jc', null);
+  if (Jc === null || Jc === 0) {
+    steps.push({
+      title: 'Шаг 1: Добавь junk-пакеты клиента',
+      text: `${ps.name} — обычный WireGuard-сервер, менять его нельзя, но junk-пакеты шлёт клиент. Добавь в [Interface]; S1–S4 и H1–H4 не трогай. Ориентир — подбор AWG Manager для WARP: Jc 4–6, Jmin 10–50, разброс Jmax−Jmin 20–100. Гарантии обхода DPI это не даёт.`,
+      cmd: 'Jc = 4\nJmin = 40\nJmax = 70',
+    });
+  }
+  if (!getStr(iface, 'i1')) {
+    steps.push({
+      title: `Шаг ${steps.length + 1}: Добавь CPS мимикрию (I1)`,
+      text: 'I1 — сигнатурный пакет, который клиент шлёт перед рукопожатием и который имитирует реальный протокол (QUIC/DNS/DTLS/STUN). Сервер его не использует и ничего менять не нужно. Сгенерируй I1 любым CPS-генератором и допиши в [Interface].',
+    });
+  }
+  return steps;
+}
+
+function buildUpgradePath(iface, version, peer) {
+  const ps = detectPlainServer(iface, peer || {});
+  if (ps) return buildPlainServerUpgrade(iface, ps);
   const steps = [];
   const hasI1 = !!getStr(iface, 'i1');
   const S3 = getInt(iface, 's3', null);
@@ -2180,7 +2275,7 @@ function runWgExtraChecks(iface, peer, peers, source, extra, obfPresent) {
   if (/(engage\.cloudflareclient\.com|^162\.159\.19[23]\.|^\[?2606:4700:d[01]::)/i.test(ep) ||
       /^172\.16\.0\.2\/32/.test(iface.address || '')) {
     push('Cloudflare WARP', 'info', ep || iface.address,
-      'Конфиг WARP (wgcf / warp-plus). Это обычный WireGuard к Cloudflare: сигнатура WireGuard открыта, для обхода блокировок WARP обычно заворачивают в AWG (Jc/S/H) или используют MASQUE.', 0, 0);
+      'Конфиг WARP (wgcf / warp-plus). Это обычный WireGuard к Cloudflare: сигнатура WireGuard открыта, для обхода блокировок WARP обычно обфусцируют только клиента (Jc/Jmin/Jmax и I1–I5; S1–S4 = 0 и H1–H4 = 1/2/3/4 остаются штатными) или используют MASQUE.', 0, 0);
   }
   if (extra && extra.reserved) {
     push('reserved', 'info', extra.reserved, 'Байты reserved из ссылки (идентификатор клиента WARP) — в .conf WireGuard их не передать, нужен клиент, который их понимает (sing-box, Xray).', 0, 0);
@@ -2359,9 +2454,9 @@ async function analyze() {
     version = detectVersion(iface);
     checks = [...runChecks(iface, peer, version),
       ...runWgExtraChecks(iface, peer, parsed.peers, input.source, input, false)];
-    scores = calcScores(checks, iface, version);
+    scores = calcScores(checks, iface, version, peer);
     fixes = buildFixes(checks, iface, peer, version);
-    upgrades = buildUpgradePath(iface, version);
+    upgrades = buildUpgradePath(iface, version, peer);
   }
 
   // Camouflage
